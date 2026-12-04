@@ -58,7 +58,7 @@ h2{margin:4px 0 14px;font-size:22px}
 .stat{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;text-align:center}
 .stat b{display:block;font-size:22px}
 .tabbar{position:fixed;left:0;right:0;bottom:0;display:flex;background:#0b1222;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
-.tab{flex:1;padding:8px 0;font-size:12px;color:var(--muted);display:flex;flex-direction:column;align-items:center;gap:2px}
+.tab{flex:1;padding:8px 0;font-size:11px;color:var(--muted);display:flex;flex-direction:column;align-items:center;gap:2px}
 .tab span{font-size:20px}
 .tab.on{color:var(--accent)}
 .overlay{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:flex-end;justify-content:center;z-index:10}
@@ -70,6 +70,16 @@ h2{margin:4px 0 14px;font-size:22px}
 .sheet .chk input{width:20px;height:20px}
 .row{display:flex;gap:10px;margin-top:14px}
 .row button{flex:1}
+button[disabled]{opacity:.55;cursor:default}
+code{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:13px}
+.ai textarea{display:block;width:100%;min-height:92px;padding:12px;font:inherit;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--text);resize:vertical;margin:10px 0}
+.ai p{margin:6px 0}
+.ai ul.tips{margin:6px 0 0;padding-left:20px}
+.check.on{background:var(--ok);border-color:var(--ok)}
+.err{color:#fecaca;background:#450a0a;border:1px solid #7f1d1d;border-radius:12px;padding:10px 12px;margin:10px 0;font-size:14px}
+.good{color:var(--ok);margin:10px 0;font-size:14px}
+.spin{display:inline-block;width:14px;height:14px;border:2px solid rgba(255,255,255,.35);border-top-color:#fff;border-radius:50%;animation:sp .8s linear infinite;vertical-align:-2px;margin-right:8px}
+@keyframes sp{to{transform:rotate(360deg)}}
 </style>
 </head>
 <body>
@@ -78,6 +88,7 @@ h2{margin:4px 0 14px;font-size:22px}
   <button class="tab" data-a="tab" data-id="today"><span>✅</span>Aujourd’hui</button>
   <button class="tab" data-a="tab" data-id="goals"><span>🎯</span>Objectifs</button>
   <button class="tab" data-a="tab" data-id="stats"><span>📊</span>Bilan</button>
+  <button class="tab" data-a="tab" data-id="ai"><span>🤖</span>IA</button>
   <button class="tab" data-a="tab" data-id="settings"><span>⚙️</span>Réglages</button>
 </nav>
 <input type="file" id="file" accept="application/json" hidden>
@@ -216,8 +227,156 @@ function vSettings() {
   </section>`;
 }
 
+/* ---------- Assistant IA (niveau 2) ---------- */
+// ⚠️ À MODIFIER : colle ici l'adresse de ton Worker Cloudflare (sans / à la fin).
+const AI_URL = 'https://daily-ai.fareschebbi-enetcom.workers.dev';
+const aiReady = () => /^https:\/\/\S+$/.test(AI_URL) && !AI_URL.includes('TON-COMPTE');
+const aiState = { text: '', busy: null, error: '', notice: '', plan: null, coach: null };
+
+function avg7() {
+  const r = [...Array(7)].map((_, i) => rate(addDays(today(), i - 6))).filter((x) => x !== null);
+  return r.length ? Math.round(r.reduce((a, b) => a + b, 0) / r.length * 100) : 0;
+}
+
+// Date estimée d'atteinte d'un objectif, au rythme des 14 derniers jours
+function projection(g) {
+  const reste = g.target - total(g);
+  if (reste <= 0) return 'atteint';
+  const since = addDays(today(), -13), end = today();
+  const perDay = g.entries.filter((e) => e.d >= since && e.d <= end).reduce((a, e) => a + e.v, 0) / 14;
+  return perDay > 0 ? addDays(today(), Math.ceil(reste / perDay)) : null;
+}
+
+// Résumé chiffré calculé ICI, sur le téléphone : l'IA commente de vrais chiffres au lieu d'inventer.
+function buildCoachContext() {
+  const t0 = today();
+  const days = [...Array(14)].map((_, i) => addDays(t0, i - 13));
+  const list = S.tasks.filter((t) => visible(t, t0));
+  const late = S.tasks.filter((t) => !t.recurring && t.done.length === 0 && t.date < t0)
+    .map((t) => ({ tache: t.title.slice(0, 60), jours_de_retard: Math.round((parse(t0) - parse(t.date)) / 86400000) }))
+    .sort((a, b) => b.jours_de_retard - a.jours_de_retard).slice(0, 5);
+  return {
+    date: t0,
+    serie_jours: streak(),
+    moyenne_7_jours_pct: avg7(),
+    taux_14_jours_pct: days.map((d) => { const r = rate(d); return r === null ? null : Math.round(r * 100); }),
+    aujourdhui: { faites: list.filter((t) => isDone(t, t0)).length, total: list.length },
+    taches_en_retard: late,
+    objectifs: S.goals.slice(0, 8).map((g) => ({
+      nom: g.name.slice(0, 50), unite: g.unit.slice(0, 20), cible: num(g.target),
+      fait: num(total(g)), pct: Math.min(100, Math.round(total(g) / g.target * 100)), fin_estimee: projection(g)
+    }))
+  };
+}
+
+async function askAI(payload) {
+  if (!navigator.onLine) throw new Error('offline');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 40000);
+  try {
+    const r = await fetch(AI_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: ctrl.signal });
+    let data = null;
+    try { data = await r.json(); } catch (e) {}
+    if (!r.ok) { const err = new Error((data && data.error) || `Erreur ${r.status}`); err.fromServer = true; throw err; }
+    if (!data) throw new Error('Réponse invalide du Worker.');
+    return data;
+  } finally { clearTimeout(timer); }
+}
+
+function aiMsg(e) {
+  if (e.fromServer) return e.message;
+  if (e.message === 'offline') return 'Pas de connexion internet : l’IA a besoin du réseau.';
+  if (e.name === 'AbortError') return 'L’IA met trop de temps à répondre. Réessaie.';
+  if (e instanceof TypeError) return 'Impossible de joindre l’IA. Vérifie l’adresse AI_URL, et que ton site est bien autorisé dans le Worker (ALLOWED_ORIGINS).';
+  return e.message || 'Erreur inconnue.';
+}
+
+function aiStart(kind) { aiState.busy = kind; aiState.error = ''; aiState.notice = ''; render(); }
+
+async function aiPlan() {
+  if (aiState.busy) return;
+  const text = aiState.text.trim();
+  if (text.length < 3) { aiState.error = 'Écris d’abord ce que tu veux planifier.'; aiState.notice = ''; return render(); }
+  aiState.plan = null;
+  aiStart('plan');
+  try {
+    const d = await askAI({ mode: 'plan', text, today: today() });
+    const items = (Array.isArray(d.tasks) ? d.tasks : [])
+      .filter((t) => t && typeof t.title === 'string' && t.title.trim())
+      .slice(0, 12)
+      .map((t) => ({ title: t.title.trim().slice(0, 100), date: /^\d{4}-\d{2}-\d{2}$/.test(t.date) ? t.date : today(), recurring: t.recurring === true, on: true }));
+    if (items.length) aiState.plan = { items, note: typeof d.note === 'string' ? d.note.slice(0, 200) : '' };
+    else aiState.error = 'Je n’ai trouvé aucune tâche dans ce texte. Essaie d’être plus précis.';
+  } catch (e) { aiState.error = aiMsg(e); }
+  aiState.busy = null;
+  render();
+}
+
+async function aiCoach() {
+  if (aiState.busy) return;
+  if (!S.tasks.length && !S.goals.length) {
+    aiState.error = 'Ajoute d’abord quelques tâches ou objectifs : le coach a besoin de données.'; aiState.notice = '';
+    return render();
+  }
+  aiStart('coach');
+  try {
+    const d = await askAI({ mode: 'coach', today: today(), context: buildCoachContext() });
+    aiState.coach = { summary: String(d.summary || ''), attention: String(d.attention || ''), actions: Array.isArray(d.actions) ? d.actions.map(String).slice(0, 3) : [] };
+  } catch (e) { aiState.error = aiMsg(e); }
+  aiState.busy = null;
+  render();
+}
+
+async function aiPing() {
+  if (aiState.busy) return;
+  aiStart('ping');
+  try {
+    const d = await askAI({ mode: 'ping' });
+    if (d.ok && d.ai) aiState.notice = 'Connexion OK ✅ : le Worker répond et l’IA est reliée.';
+    else aiState.error = 'Le Worker répond, mais il n’est pas relié à Workers AI (liaison « AI » manquante).';
+  } catch (e) { aiState.error = aiMsg(e); }
+  aiState.busy = null;
+  render();
+}
+
+function aiAdd() {
+  if (!aiState.plan) return;
+  const sel = aiState.plan.items.filter((i) => i.on);
+  if (!sel.length) return;
+  sel.forEach((i) => S.tasks.push({ id: uid(), title: i.title, recurring: i.recurring, created: i.date, date: i.date, done: [] }));
+  save();
+  aiState.plan = null; aiState.text = ''; aiState.error = '';
+  aiState.notice = `${sel.length} tâche${sel.length > 1 ? 's' : ''} ajoutée${sel.length > 1 ? 's' : ''} ✅ Retrouve-les dans « Aujourd’hui ».`;
+  render();
+}
+
+function vAI() {
+  const a = aiState, spin = '<span class="spin"></span>', head = '<h2>Assistant IA</h2>';
+  if (!aiReady()) return head + `<section class="card"><b>L’IA n’est pas encore reliée</b>
+    <p class="muted">Déploie le Worker Cloudflare (fichier <code>worker.js</code>), puis colle son adresse dans <code>index.html</code>, à la ligne <code>const AI_URL</code>, et publie le fichier sur GitHub.</p></section>`;
+  const dayLabel = (k) => k === today() ? 'aujourd’hui' : fmt(k, { weekday: 'short', day: 'numeric', month: 'short' });
+  const n = a.plan ? a.plan.items.filter((i) => i.on).length : 0;
+  const plan = a.plan ? `<section class="card ai"><b>Tâches proposées</b>${a.plan.note ? `<p class="muted">${esc(a.plan.note)}</p>` : ''}
+    <ul class="list">${a.plan.items.map((t, i) => `<li class="task">
+      <button class="check ${t.on ? 'on' : ''}" data-a="aiPick" data-i="${i}" aria-label="Sélectionner">${t.on ? '✓' : ''}</button>
+      <div class="grow"><div>${esc(t.title)}</div><div class="tags"><span>${esc(dayLabel(t.date))}</span>${t.recurring ? '<span>↻ chaque jour</span>' : ''}</div></div></li>`).join('')}</ul>
+    <button class="primary wide" data-a="aiAdd" ${n ? '' : 'disabled'}>+ Ajouter la sélection (${n})</button></section>` : '';
+  const c = a.coach;
+  const coach = c ? `<section class="card ai"><b>Bilan du coach</b><p>${esc(c.summary)}</p>${c.attention ? `<p class="muted">⚠️ ${esc(c.attention)}</p>` : ''}${c.actions.length ? `<b>Pour demain</b><ul class="tips">${c.actions.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}</section>` : '';
+  return head + `<p class="muted">Ton texte et tes statistiques sont envoyés à l’IA de Cloudflare pour générer la réponse.</p>
+  ${a.notice ? `<p class="good">${esc(a.notice)}</p>` : ''}${a.error ? `<div class="err">${esc(a.error)}</div>` : ''}
+  <section class="card ai"><b>✨ Planifier avec l’IA</b>
+    <textarea id="aiText" maxlength="600" placeholder="ex : demain réviser l’automatique 2 h puis sport ; chaque jour lire 20 pages">${esc(a.text)}</textarea>
+    <button class="primary wide" data-a="aiPlan" ${a.busy ? 'disabled' : ''}>${a.busy === 'plan' ? spin + 'Réflexion…' : 'Générer les tâches'}</button>
+  </section>${plan}
+  <section class="card ai"><b>🧠 Mon coach</b><p class="muted">Analyse ta série, tes retards et ton rythme sur chaque objectif.</p>
+    <button class="ghost wide" data-a="aiCoach" ${a.busy ? 'disabled' : ''}>${a.busy === 'coach' ? spin + 'Analyse…' : 'Analyser ma progression'}</button>
+  </section>${coach}
+  <button class="link" data-a="aiPing" ${a.busy ? 'disabled' : ''}>${a.busy === 'ping' ? 'Test en cours…' : 'Tester la connexion'}</button>`;
+}
+
 function render() {
-  const v = { today: vToday, goals: vGoals, stats: vStats, settings: vSettings }[view]();
+  const v = { today: vToday, goals: vGoals, stats: vStats, ai: vAI, settings: vSettings }[view]();
   $('#app').innerHTML = v;
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('on', t.dataset.id === view));
 }
@@ -288,13 +447,18 @@ const actions = {
   delGoal: (b) => { if (confirm('Supprimer cet objectif et son historique ?')) { S.goals = S.goals.filter((g) => g.id !== b.dataset.id); save(); render(); } },
   export: exportData,
   import: () => $('#file').click(),
-  reset: () => { if (confirm('Tout effacer définitivement ?')) { S = empty(); save(); render(); } }
+  reset: () => { if (confirm('Tout effacer définitivement ?')) { S = empty(); save(); render(); } },
+  aiPlan, aiCoach, aiPing, aiAdd,
+  aiPick: (b) => { const it = aiState.plan && aiState.plan.items[+b.dataset.i]; if (it) { it.on = !it.on; render(); } }
 };
 
 document.addEventListener('click', (e) => {
   const b = e.target.closest('[data-a]');
   if (b && actions[b.dataset.a]) actions[b.dataset.a](b);
 });
+
+// Garde en mémoire le texte tapé (render() reconstruit la page)
+document.addEventListener('input', (e) => { if (e.target.id === 'aiText') aiState.text = e.target.value; });
 
 $('#file').addEventListener('change', (e) => {
   const f = e.target.files[0]; if (!f) return;
