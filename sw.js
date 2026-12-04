@@ -1,6 +1,6 @@
 // Service worker : permet à l'appli de fonctionner hors connexion.
 // Si tu modifies l'appli, change le numéro de version (daily-v2, v3...) pour forcer la mise à jour.
-const CACHE = 'daily-v1';
+const CACHE = 'daily-v2';
 const ASSETS = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
